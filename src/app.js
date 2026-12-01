@@ -127,6 +127,7 @@ Alpine.data('todoApp', () => ({
   newTaskRepeat: '',
   addBarExpanded: false,
   creatingTask: false,
+  pendingCreates: new Map(),
 
   // Detail pane state
   newStepTitle: '',
@@ -777,7 +778,15 @@ Alpine.data('todoApp', () => ({
   },
 
   async refreshWorkspaceSilently() {
-    if (!this.userId || this.isOffline || this.isSyncing || this.pendingSyncCount > 0) return
+    if (
+      !this.userId ||
+      this.isOffline ||
+      this.isSyncing ||
+      this.pendingSyncCount > 0 ||
+      this.pendingCreates.size > 0
+    ) {
+      return
+    }
     if (!navigator.onLine) {
       this.isOffline = true
       return
@@ -983,22 +992,31 @@ Alpine.data('todoApp', () => ({
   // ===========================
   // Task CRUD
   // ===========================
-  async submitNewTask() {
-    const title = this.newTaskTitle.trim()
-    if (!title || this.creatingTask) return
+  async awaitPendingCreate(todoId) {
+    const pending = this.pendingCreates.get(todoId)
+    if (pending) {
+      await pending
+    }
+  },
 
-    this.creatingTask = true
+  submitNewTask() {
+    const title = this.newTaskTitle.trim()
+    if (!title) return
+
     this.errorMessage = ''
 
     const id = generateId()
     const now = new Date().toISOString()
     const listId = this.activeView === 'list' ? this.activeListId : null
+    const rawDueDate = this.newTaskDueDate
+    const rawReminderLocal = this.newTaskReminderLocal
+    const rawRepeat = this.newTaskRepeat
     const dueDate =
-      this.newTaskDueDate || (this.activeView === 'my-day' ? getTodayIso() : null)
-    const reminderAt = this.newTaskReminderLocal
-      ? fromDateTimeLocalValue(this.newTaskReminderLocal)
+      rawDueDate || (this.activeView === 'my-day' ? getTodayIso() : null)
+    const reminderAt = rawReminderLocal
+      ? fromDateTimeLocalValue(rawReminderLocal)
       : null
-    const repeatPattern = this.newTaskRepeat || null
+    const repeatPattern = rawRepeat || null
 
     const localTodo = {
       id,
@@ -1016,30 +1034,42 @@ Alpine.data('todoApp', () => ({
       steps: []
     }
 
-    const applyOffline = async () => {
-      this.todos.unshift(localTodo)
-      await this.queueOfflineOp({
-        entity: 'todo',
-        action: 'create',
-        entityId: id,
-        payload: {
-          title,
-          listId,
-          dueDate,
-          reminderAt,
-          repeatPattern,
-          note: '',
-          isCompleted: false,
-          completedAt: null,
-          position: 0
-        }
-      })
+    const offlinePayload = {
+      title,
+      listId,
+      dueDate,
+      reminderAt,
+      repeatPattern,
+      note: '',
+      isCompleted: false,
+      completedAt: null,
+      position: 0
     }
 
-    try {
-      if (this.shouldQueueLocally()) {
-        await applyOffline()
-      } else {
+    // Optimistically insert and reset the input immediately
+    this.todos.unshift(localTodo)
+    this.newTaskTitle = ''
+    this.newTaskDueDate = ''
+    this.newTaskReminderLocal = ''
+    this.newTaskRepeat = ''
+    this.$nextTick(() => {
+      const behavior = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'
+      this.$refs.tasksScroller?.scrollTo({ top: 0, behavior })
+      this.$refs.newTaskInput?.focus()
+    })
+
+    const persistCreate = (async () => {
+      try {
+        if (this.shouldQueueLocally()) {
+          await this.queueOfflineOp({
+            entity: 'todo',
+            action: 'create',
+            entityId: id,
+            payload: offlinePayload
+          })
+          return
+        }
+
         try {
           const created = await createTodo({
             id,
@@ -1049,38 +1079,62 @@ Alpine.data('todoApp', () => ({
             reminderAt,
             repeatPattern
           })
-          this.todos.unshift(created)
-          await this.persistWorkspaceCache()
+          const existing = this.todos.find(t => t.id === id)
+          if (existing) {
+            existing.createdAt = created.createdAt
+            if (existing.updatedAt === now) {
+              existing.updatedAt = created.updatedAt
+            }
+          }
+          this.persistWorkspaceCache().catch(() => {})
         } catch (err) {
           if (isNetworkError(err)) {
             this.isOffline = true
-            await applyOffline()
+            await this.queueOfflineOp({
+              entity: 'todo',
+              action: 'create',
+              entityId: id,
+              payload: offlinePayload
+            })
           } else {
             throw err
           }
         }
+      } catch (err) {
+        console.error('Create task failed:', err)
+        this.todos = this.todos.filter(t => t.id !== id)
+        if (this.selectedTodoId === id) {
+          this.selectedTodoId = null
+          this.mobileView = 'list'
+          this.syncUrl({ replace: true })
+        }
+        if (!this.newTaskTitle.trim()) {
+          this.newTaskTitle = title
+          this.newTaskDueDate = rawDueDate
+          this.newTaskReminderLocal = rawReminderLocal
+          this.newTaskRepeat = rawRepeat
+        }
+        this.errorMessage = err.message || 'Unable to add task.'
+        this.persistWorkspaceCache().catch(() => {})
       }
+    })()
 
-      this.newTaskTitle = ''
-      this.newTaskDueDate = ''
-      this.newTaskReminderLocal = ''
-      this.newTaskRepeat = ''
-      this.$nextTick(() => {
-        const behavior = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'
-        this.$refs.tasksScroller?.scrollTo({ top: 0, behavior })
-        this.$refs.newTaskInput?.focus()
-      })
-    } catch (err) {
-      console.error('Create task failed:', err)
-      this.errorMessage = err.message || 'Unable to add task.'
-    } finally {
-      this.creatingTask = false
-    }
+    this.pendingCreates.set(id, persistCreate)
+    persistCreate.finally(() => {
+      if (this.pendingCreates.get(id) === persistCreate) {
+        this.pendingCreates.delete(id)
+      }
+    })
   },
 
   async toggleTodo(todo) {
     const wasCompleted = todo.isCompleted
     this.errorMessage = ''
+
+    await this.awaitPendingCreate(todo.id)
+    const current = this.todos.find(t => t.id === todo.id)
+    if (!current) return
+    todo = current
 
     const applyOffline = async () => {
       const now = new Date().toISOString()
@@ -1243,7 +1297,7 @@ Alpine.data('todoApp', () => ({
   },
 
   flushPendingSaves() {
-    const promises = []
+    const promises = [...this.pendingCreates.values()]
     for (const id of Object.keys(this.detailSaveTimers)) {
       clearTimeout(this.detailSaveTimers[id])
       delete this.detailSaveTimers[id]
@@ -1253,6 +1307,7 @@ Alpine.data('todoApp', () => ({
   },
 
   async persistTodoText(todoId) {
+    await this.awaitPendingCreate(todoId)
     const todo = this.todos.find(t => t.id === todoId)
     if (!todo) return
     const trimmedTitle = todo.title.trim()
@@ -1312,6 +1367,11 @@ Alpine.data('todoApp', () => ({
   async patchSelectedTodo(todo, patch, errorFallback) {
     if (!todo) return
     this.errorMessage = ''
+
+    await this.awaitPendingCreate(todo.id)
+    const current = this.todos.find(t => t.id === todo.id)
+    if (!current) return
+    todo = current
 
     const applyOffline = async () => {
       const updatedLocal = {
@@ -1470,6 +1530,9 @@ Alpine.data('todoApp', () => ({
     const snapshot = JSON.parse(JSON.stringify(todo))
     this.errorMessage = ''
 
+    await this.awaitPendingCreate(todo.id)
+    if (!this.todos.some(t => t.id === todo.id)) return
+
     const removeLocal = () => {
       this.todos = this.todos.filter(t => t.id !== todo.id)
       this.selectedTodoId = null
@@ -1547,11 +1610,15 @@ Alpine.data('todoApp', () => ({
     if (!todo || !title) return
 
     this.errorMessage = ''
+    await this.awaitPendingCreate(todo.id)
+    const current = this.todos.find(t => t.id === todo.id)
+    if (!current) return
+    const targetTodo = current
     const id = generateId()
-    const position = todo.steps.length
+    const position = targetTodo.steps.length
     const localStep = {
       id,
-      todoId: todo.id,
+      todoId: targetTodo.id,
       title,
       isCompleted: false,
       position,
@@ -1559,12 +1626,12 @@ Alpine.data('todoApp', () => ({
     }
 
     const applyOffline = async () => {
-      todo.steps.push(localStep)
+      targetTodo.steps.push(localStep)
       await this.queueOfflineOp({
         entity: 'step',
         action: 'create',
         entityId: id,
-        parentId: todo.id,
+        parentId: targetTodo.id,
         payload: {
           title,
           isCompleted: false,
@@ -1580,11 +1647,11 @@ Alpine.data('todoApp', () => ({
         try {
           const step = await createStep({
             id,
-            todoId: todo.id,
+            todoId: targetTodo.id,
             title,
             position
           })
-          todo.steps.push(step)
+          targetTodo.steps.push(step)
           await this.persistWorkspaceCache()
         } catch (err) {
           if (isNetworkError(err)) {

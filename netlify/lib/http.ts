@@ -26,14 +26,27 @@ export function errorResponse(status: number, message: string, code = 'ERROR'): 
   return jsonResponse({ error: message, code }, status)
 }
 
+export function extractPgError(err: unknown): { code: string; constraint: string } {
+  let current: unknown = err
+  for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth++) {
+    const candidate = current as { code?: unknown; constraint?: unknown; cause?: unknown }
+    if (typeof candidate.code === 'string' && candidate.code) {
+      return {
+        code: candidate.code,
+        constraint: typeof candidate.constraint === 'string' ? candidate.constraint : ''
+      }
+    }
+    current = candidate.cause
+  }
+  return { code: '', constraint: '' }
+}
+
 export function handleRouteError(err: unknown): Response {
   if (err instanceof ApiError) {
     return errorResponse(err.status, err.message, err.code)
   }
 
-  const pgCode = typeof err === 'object' && err !== null && 'code' in err
-    ? String((err as { code?: unknown }).code)
-    : ''
+  const { code: pgCode } = extractPgError(err)
 
   if (pgCode === '22P02') {
     return errorResponse(400, 'Invalid identifier or value format.', 'INVALID_INPUT')

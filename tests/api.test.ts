@@ -583,6 +583,50 @@ describe('Cross-tenant isolation (RLS replacement)', () => {
 
     expect(
       (
+        await todosHandler(
+          makeRequest('/api/todos', {
+            method: 'POST',
+            user: USER_B,
+            body: {
+              id: '00000000-0000-4000-8000-000000000099',
+              title: 'Sneaky Client-ID Task',
+              listId: listA.id
+            }
+          }),
+          makeContext()
+        )
+      ).status
+    ).toBe(404)
+
+    const todoB = await readJson(
+      await todosHandler(
+        makeRequest('/api/todos', {
+          method: 'POST',
+          user: USER_B,
+          body: { title: 'Bob Own Task' }
+        }),
+        makeContext()
+      )
+    )
+    expect(
+      (
+        await todosHandler(
+          makeRequest(`/api/todos/${todoB.id}`, {
+            method: 'PATCH',
+            user: USER_B,
+            body: { listId: listA.id }
+          }),
+          makeContext({ id: todoB.id })
+        )
+      ).status
+    ).toBe(404)
+    await todosHandler(
+      makeRequest(`/api/todos/${todoB.id}`, { method: 'DELETE', user: USER_B }),
+      makeContext({ id: todoB.id })
+    )
+
+    expect(
+      (
         await stepsHandler(
           makeRequest('/api/steps', {
             method: 'POST',

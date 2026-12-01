@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-01
+
+### Changed
+- Made adding a task optimistic when online so new tasks appear and clear the input immediately, reconciling with the server response in the background (with rollback on server error, offline queueing on network drop, and coordination for immediate follow-up edits).
+- Removed the redundant list-ownership pre-check `SELECT` query in `/api/todos` endpoints, relying on the database's composite foreign key constraint (`todos_list_owner_fkey`) to enforce ownership in a single round-trip.
+
 ## 2026-11-24
 
 ### Added

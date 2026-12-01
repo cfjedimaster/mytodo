@@ -1,7 +1,7 @@
 import type { Config, Context } from '@netlify/functions'
 import { requireAuth, requireSameOrigin } from '../lib/auth.ts'
 import { getDb, withTransaction } from '../lib/db.ts'
-import { ApiError, handleRouteError, jsonResponse } from '../lib/http.ts'
+import { ApiError, extractPgError, handleRouteError, jsonResponse } from '../lib/http.ts'
 import { mapTodo, type StepRow, type TodoRow } from '../lib/mappers.ts'
 import {
   optionalNote,
@@ -30,18 +30,6 @@ const TODO_SELECT_COLUMNS = `
   created_at,
   updated_at
 `
-
-async function assertListOwned(listId: string, userId: string): Promise<void> {
-  const db = getDb()
-  const rows = await db.sql<{ id: string }>`
-    SELECT id
-    FROM public.todo_lists
-    WHERE id = ${listId} AND user_id = ${userId}
-  `
-  if (rows.length === 0) {
-    throw new ApiError(404, 'List not found.', 'NOT_FOUND')
-  }
-}
 
 export default async (req: Request, context: Context): Promise<Response> => {
   try {
@@ -81,10 +69,6 @@ export default async (req: Request, context: Context): Promise<Response> => {
           position: index
         }
       })
-
-      if (listId) {
-        await assertListOwned(listId, user.id)
-      }
 
       const restored = await withTransaction(async client => {
         const todoRes = await client.query(
@@ -218,10 +202,6 @@ export default async (req: Request, context: Context): Promise<Response> => {
         : null
       const position = validatePosition(body.position, 0)
 
-      if (listId) {
-        await assertListOwned(listId, user.id)
-      }
-
       if (id) {
         const rows = await db.sql<TodoRow>`
           INSERT INTO public.todos (
@@ -283,9 +263,6 @@ export default async (req: Request, context: Context): Promise<Response> => {
       }
       if (body.listId !== undefined) {
         const listId = optionalUuid(body.listId, 'list id')
-        if (listId) {
-          await assertListOwned(listId, user.id)
-        }
         params.push(listId)
         assignments.push(`list_id = $${params.length}`)
       }
@@ -361,6 +338,10 @@ export default async (req: Request, context: Context): Promise<Response> => {
 
     throw new ApiError(405, 'Method not allowed.', 'METHOD_NOT_ALLOWED')
   } catch (err) {
+    const { code, constraint } = extractPgError(err)
+    if (code === '23503' && constraint === 'todos_list_owner_fkey') {
+      return handleRouteError(new ApiError(404, 'List not found.', 'NOT_FOUND'))
+    }
     return handleRouteError(err)
   }
 }
